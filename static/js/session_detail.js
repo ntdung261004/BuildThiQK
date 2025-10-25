@@ -1,9 +1,10 @@
+// static/js/session_detail.js
+
 document.addEventListener('DOMContentLoaded', async function() {
     // --- KHAI BÁO CÁC BIẾN GIAO DIỆN ---
     const pathParts = window.location.pathname.split('/');
     const sessionId = pathParts.length > 2 ? pathParts[pathParts.length - 1] : null;
 
-    // ... (giữ nguyên các biến khai báo khác của bạn)
     const sessionNameHeader = document.getElementById('session-name-header');
     const exerciseNameDisplay = document.getElementById('exercise-name-display');
     const soldiersList = document.getElementById('soldiers-list');
@@ -25,82 +26,39 @@ document.addEventListener('DOMContentLoaded', async function() {
 
     let activeShooterId = null;
     let lastProcessedShotId = null;
-    let connectionInterval;
-    let dataFeedInterval;
-    let soldiers = []; // Khai báo ở đây để có thể truy cập toàn cục trong file
+    let soldiers = [];
     let isUserDraggingZoom = false;
 
+    // <<< BẮT ĐẦU PHẦN THAY ĐỔI LỚN >>>
 
-    // --- 2. LOGIC XỬ LÝ SỰ KIỆN KẾT THÚC PHIÊN ---
-    const finishSessionBtn = document.getElementById('end-session-btn');
-    const endSessionModalEl = document.getElementById('endSessionConfirmModal');
+    // 1. Khởi tạo kết nối WebSocket tới server.
+    const socket = io();
 
-    if (finishSessionBtn && endSessionModalEl) {
-        const endSessionModal = new bootstrap.Modal(endSessionModalEl);
-        const confirmEndSessionBtn = document.getElementById('confirmEndSessionBtn');
-
-        // Khi người dùng bấm nút "Kết thúc" -> Mở Modal
-        finishSessionBtn.addEventListener('click', () => {
-            endSessionModal.show();
-        });
-
-        // Khi người dùng bấm nút "Xác nhận" trong Modal
-        confirmEndSessionBtn.addEventListener('click', async () => {
-            // Hiển thị trạng thái đang xử lý trên nút
-            confirmEndSessionBtn.disabled = true;
-            confirmEndSessionBtn.innerHTML = `<span class="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span> Đang xử lý...`;
-
-            try {
-                const response = await fetch(`/api/training_sessions/${sessionId}/finish`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' }
-                });
-
-                const result = await response.json();
-
-                if (response.ok) {
-                    endSessionModal.hide();
-                    showToast('Phiên tập đã kết thúc thành công!');
-                    
-                    // Chờ 2 giây để người dùng thấy thông báo rồi mới chuyển trang
-                    setTimeout(() => {
-                        window.location.href = '/training';
-                    }, 2000);
-                } else {
-                    throw new Error(result.message || 'Có lỗi không xác định.');
-                }
-
-            } catch (error) {
-                console.error('Lỗi khi kết thúc phiên:', error);
-                endSessionModal.hide();
-                showToast(`Lỗi: ${error.message}`, 'danger');
-            } finally {
-                // Trả lại trạng thái ban đầu cho nút sau khi xử lý xong
-                confirmEndSessionBtn.disabled = false;
-                confirmEndSessionBtn.innerHTML = 'Xác nhận';
-            }
-        });
-    }
-
-    // =======================================================================
-    // === KẾT THÚC PHẦN NÂNG CẤP ===
-    // =======================================================================
-
-
-    // --- CÁC HÀM GỐC CỦA BẠN (GIỮ NGUYÊN) ---
-    // (Toàn bộ các hàm còn lại của bạn được giữ nguyên ở đây)
-
-    window.addEventListener('beforeunload', function(event) {
-        // navigator.sendBeacon đảm bảo yêu cầu được gửi đi một cách đáng tin cậy
-        // ngay cả khi trang đang trong quá trình đóng lại.
-        // CHÚNG TA GIỮ LẠI DÒNG NÀY ĐỂ ĐẢM BẢO SERVER LUÔN CẬP NHẬT ĐÚNG TRẠNG THÁI.
-        if (navigator.sendBeacon) {
-            navigator.sendBeacon('/api/deactivate_shooter', new Blob());
-            console.log("Đã gửi yêu cầu hủy kích hoạt đến server một cách thầm lặng.");
-        }
-        
-        // (Toàn bộ phần "if (activeShooterId)" gây ra popup đã được xóa bỏ)
+    // 2. Lắng nghe các sự kiện từ server qua WebSocket.
+    socket.on('connect', () => {
+        console.log('✅ SESSION_DETAIL: Đã kết nối tới server qua WebSocket!');
     });
+
+    socket.on('server_stream', (data) => {
+        // 3. Đây là nơi nhận video!
+        if (videoFeed && data.image) {
+            videoFeed.src = 'data:image/jpeg;base64,' + data.image;
+        }
+    });
+
+    socket.on('disconnect', () => {
+        console.warn('⚠️ SESSION_DETAIL: Đã mất kết nối WebSocket.');
+    });
+
+    // 4. Lắng nghe sự kiện có kết quả bắn mới được đẩy về
+    socket.on('new_processed_data', (data) => {
+        console.log("Nhận được dữ liệu bắn mới qua WebSocket:", data);
+        if (data && data.shot_id && data.shot_id !== lastProcessedShotId) {
+             updateLatestResultPanel(data); // Gọi hàm cập nhật giao diện
+        }
+    });
+
+    // <<< KẾT THÚC PHẦN THAY ĐỔI LỚN >>>
 
     function updateConnectionStatus(isConnected) {
         if (isConnected) {
@@ -108,7 +66,7 @@ document.addEventListener('DOMContentLoaded', async function() {
             connectionText.textContent = 'Thiết bị đã kết nối';
             videoFeed.style.display = 'block';
             statusMessage.style.display = 'none';
-            videoFeed.src = '/video_feed';
+            // 5. XÓA DÒNG CŨ: `videoFeed.src = '/video_feed';` đã bị xóa bỏ.
         } else {
             connectionStatusBanner.className = 'mb-2 fw-bold alert alert-danger';
             connectionText.textContent = 'Thiết bị ngắt kết nối';
@@ -118,6 +76,85 @@ document.addEventListener('DOMContentLoaded', async function() {
         }
     }
 
+    function updateLatestResultPanel(data) {
+        if (!data) return;
+
+        shotTime.textContent = data.time;
+        targetName.textContent = data.target;
+        shotScore.textContent = data.score;
+
+        if (data.shot_id && data.shot_id !== lastProcessedShotId) {
+            if (!activeShooterId) {
+                console.log("Bỏ qua phát bắn vì chưa chọn xạ thủ.");
+                lastProcessedShotId = data.shot_id;
+                return; 
+            }
+
+            lastProcessedShotId = data.shot_id;
+            if (data.image_data) {
+                targetImage.src = `data:image/jpeg;base64,${data.image_data}`;
+                targetImage.style.display = 'block';
+                targetImageNotice.style.display = 'none';
+            }
+            
+            // Cập nhật các phần khác của giao diện
+            loadShotHistory();
+            updateSessionOverview();
+
+            // Cập nhật badge số lần bắn của xạ thủ
+            const shooterListItem = soldiersList.querySelector(`[data-soldier-item-id="${activeShooterId}"]`);
+            if (shooterListItem) {
+                const shotCountBadge = shooterListItem.querySelector('.badge');
+                if (shotCountBadge) {
+                    const currentCount = parseInt(shotCountBadge.innerText.trim().replace(/<[^>]*>?/gm, '')) || 0;
+                    shotCountBadge.innerHTML = `<i class="fas fa-bullseye me-1"></i>${currentCount + 1}`;
+                }
+            }
+        }
+    }
+
+    // Các hàm khác không thay đổi nhiều...
+    // (Toàn bộ các hàm còn lại của bạn được giữ nguyên)
+
+    // ... (toàn bộ các hàm gốc của bạn như loadSessionDetails, handleSelectShooter,...)
+    const finishSessionBtn = document.getElementById('end-session-btn');
+    const endSessionModalEl = document.getElementById('endSessionConfirmModal');
+
+    if (finishSessionBtn && endSessionModalEl) {
+        const endSessionModal = new bootstrap.Modal(endSessionModalEl);
+        const confirmEndSessionBtn = document.getElementById('confirmEndSessionBtn');
+
+        finishSessionBtn.addEventListener('click', () => endSessionModal.show());
+
+        confirmEndSessionBtn.addEventListener('click', async () => {
+            confirmEndSessionBtn.disabled = true;
+            confirmEndSessionBtn.innerHTML = `<span class="spinner-border spinner-border-sm"></span> Đang xử lý...`;
+            try {
+                const response = await fetch(`/api/training_sessions/${sessionId}/finish`, { method: 'POST' });
+                const result = await response.json();
+                if (response.ok) {
+                    endSessionModal.hide();
+                    showToast('Phiên tập đã kết thúc thành công!');
+                    setTimeout(() => window.location.href = '/training', 2000);
+                } else {
+                    throw new Error(result.message || 'Lỗi không xác định.');
+                }
+            } catch (error) {
+                endSessionModal.hide();
+                showToast(`Lỗi: ${error.message}`, 'danger');
+            } finally {
+                confirmEndSessionBtn.disabled = false;
+                confirmEndSessionBtn.innerHTML = 'Xác nhận';
+            }
+        });
+    }
+
+    window.addEventListener('beforeunload', function(event) {
+        if (navigator.sendBeacon) {
+            navigator.sendBeacon('/api/deactivate_shooter', new Blob());
+        }
+    });
+
     function toggleResultPanel(state, message = 'Vui lòng chọn một xạ thủ để bắt đầu!') {
         const resultList = document.querySelector('#current-shooter-name').closest('.list-group');
         const targetImageContainer = document.getElementById('target-image-container');
@@ -126,7 +163,7 @@ document.addEventListener('DOMContentLoaded', async function() {
         
         if (state === 'show') {
             resultList.style.display = 'block';
-            targetImageContainer.style.display = 'flex'; // Use flex for centering
+            targetImageContainer.style.display = 'flex';
         } else {
             resultList.style.display = 'none';
             targetImageContainer.style.display = 'none';
@@ -149,69 +186,18 @@ document.addEventListener('DOMContentLoaded', async function() {
     async function checkConnectionStatus() {
         try {
             const response = await fetch('/connection-status');
-            const data = await response.json(); // Luôn lấy dữ liệu JSON
-
-            // Cập nhật trạng thái kết nối chung
+            const data = await response.json();
             updateConnectionStatus(response.ok && data.status === 'connected');
-
-            // --- PHẦN NÂNG CẤP ĐỒNG BỘ ZOOM ---
-            // Chỉ cập nhật nếu kết nối và người dùng không đang kéo thanh trượt
             if (response.ok && data.status === 'connected' && !isUserDraggingZoom) {
-                const currentZoom = data.zoom || 1.0;
                 const zoomSlider = document.getElementById('zoom-slider');
                 const zoomValueDisplay = document.getElementById('zoom-value-display');
-
                 if (zoomSlider && zoomValueDisplay) {
-                    zoomSlider.value = currentZoom;
-                    zoomValueDisplay.textContent = `${parseFloat(currentZoom).toFixed(1)}x`;
+                    zoomSlider.value = data.zoom || 1.0;
+                    zoomValueDisplay.textContent = `${parseFloat(data.zoom || 1.0).toFixed(1)}x`;
                 }
             }
-            // --- KẾT THÚC PHẦN NÂNG CẤP ---
-
         } catch (error) {
             updateConnectionStatus(false);
-        }
-    }
-
-    async function updateProcessedData() {
-        try {
-            const response = await fetch('/data_feed');
-            if (!response.ok) return;
-
-            const data = await response.json();
-            
-            shotTime.textContent = data.time;
-            targetName.textContent = data.target;
-            shotScore.textContent = data.score;
-            
-            if (data.shot_id && data.shot_id !== lastProcessedShotId) {
-                if (!activeShooterId) {
-                    console.log("Bỏ qua phát bắn vì chưa chọn xạ thủ.");
-                    lastProcessedShotId = data.shot_id;
-                    return; 
-                }
-
-                lastProcessedShotId = data.shot_id;
-                if (data.image_data) {
-                    targetImage.src = `data:image/jpeg;base64,${data.image_data}`;
-                    targetImage.style.display = 'block';
-                    targetImageNotice.style.display = 'none';
-                }
-                
-                await loadShotHistory();
-                await updateSessionOverview();
-
-                const shooterListItem = soldiersList.querySelector(`[data-soldier-item-id="${activeShooterId}"]`);
-                if (shooterListItem) {
-                    const shotCountBadge = shooterListItem.querySelector('.badge');
-                    if (shotCountBadge) {
-                        const currentCount = parseInt(shotCountBadge.innerText.trim()) || 0;
-                        shotCountBadge.innerHTML = `<i class="fas fa-bullseye me-1"></i>${currentCount + 1}`;
-                    }
-                }
-            }
-        } catch (error) {
-            console.error("Lỗi khi cập nhật dữ liệu:", error);
         }
     }
 
@@ -299,7 +285,7 @@ document.addEventListener('DOMContentLoaded', async function() {
             totalShotsEl.textContent = '0';
             hitRateEl.textContent = '0%';
             averageScoreEl.textContent = '0.0';
-            return 0;
+            return;
         }
 
         try {
@@ -310,10 +296,8 @@ document.addEventListener('DOMContentLoaded', async function() {
             totalShotsEl.textContent = stats.total_shots;
             hitRateEl.textContent = stats.hit_rate;
             averageScoreEl.textContent = stats.average_score;
-            return stats.total_shots; 
         } catch (error) {
             console.error("Lỗi khi cập nhật thành tích:", error);
-            return 0;
         }
     }
 
@@ -356,7 +340,7 @@ document.addEventListener('DOMContentLoaded', async function() {
             const data = await response.json();
             if (data.active_soldier_id) {
                 activeShooterId = data.active_soldier_id;
-                const selectedSoldier = soldiers.find(s => s.id === activeShooterId);
+                const selectedSoldier = soldiers.find(s => s.id === parseInt(activeShooterId));
                 if (selectedSoldier) {
                     currentShooterName.textContent = `${selectedSoldier.rank} ${selectedSoldier.name}`;
                 }
@@ -383,82 +367,79 @@ document.addEventListener('DOMContentLoaded', async function() {
         }
     }
 
-    // --- KHỞI CHẠY ---
-    const sessionStatus = await loadSessionDetails();
-    if (sessionStatus !== 'COMPLETED') {
-        startTrainingSession();
-        updateSessionOverview();
-        connectionInterval = setInterval(checkConnectionStatus, 3000);
-        dataFeedInterval = setInterval(updateProcessedData, 1000);
-        soldiersList.addEventListener('click', handleSelectShooter);
-        // ... (giữ nguyên logic điều khiển livestream của bạn)
-        const recenterBtn = document.getElementById('recenter-btn');
-        const zoomSlider = document.getElementById('zoom-slider');
-        const zoomValueDisplay = document.getElementById('zoom-value-display');
-        let isCenteringMode = false;
+    async function main() {
+        const sessionStatus = await loadSessionDetails();
+        if (sessionStatus !== 'COMPLETED') {
+            startTrainingSession();
+            updateSessionOverview();
+            setInterval(checkConnectionStatus, 3000);
+            soldiersList.addEventListener('click', handleSelectShooter);
+            
+            const recenterBtn = document.getElementById('recenter-btn');
+            const zoomSlider = document.getElementById('zoom-slider');
+            const zoomValueDisplay = document.getElementById('zoom-value-display');
+            let isCenteringMode = false;
 
-        async function sendPiCommand(endpoint, body) {
-            try {
-                await fetch(endpoint, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(body)
-                });
-                if (response.ok) {
-                    // Nếu có tin nhắn thành công, hiển thị toast
-                    if (successMessage) {
-                        showToast(successMessage);
+            async function sendPiCommand(endpoint, body, successMessage) {
+                try {
+                    const response = await fetch(endpoint, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(body)
+                    });
+                    if (response.ok) {
+                        if (successMessage) showToast(successMessage);
+                    } else {
+                        const result = await response.json();
+                        showToast(result.message || 'Lệnh không thành công', 'danger');
                     }
-                } else {
-                    // Nếu có lỗi, hiển thị toast báo lỗi
-                    const result = await response.json();
-                    showToast(result.message || 'Lệnh không thành công', 'danger');
+                } catch (error) {
+                    console.error(`Lỗi khi gửi lệnh đến ${endpoint}:`, error);
                 }
-            } catch (error) {
-                console.error(`Lỗi khi gửi lệnh đến ${endpoint}:`, error);
+            }
+
+            if (recenterBtn) {
+                recenterBtn.addEventListener('click', () => {
+                    isCenteringMode = !isCenteringMode;
+                    recenterBtn.classList.toggle('btn-success', isCenteringMode);
+                    recenterBtn.classList.toggle('btn-secondary', !isCenteringMode);
+                    videoFeed.style.cursor = isCenteringMode ? 'crosshair' : 'default';
+                });
+            }
+            if (videoFeed) {
+                videoFeed.addEventListener('click', (event) => {
+                    if (!isCenteringMode) return;
+                    const rect = videoFeed.getBoundingClientRect();
+                    const x = event.clientX - rect.left;
+                    const y = event.clientY - rect.top;
+                    const nativeWidth = 480; const nativeHeight = 640;
+                    const scaledX = Math.round((x / videoFeed.clientWidth) * nativeWidth);
+                    const scaledY = Math.round((y / videoFeed.clientHeight) * nativeHeight);
+                    
+                    sendPiCommand('/set_center', { center: { x: scaledX, y: scaledY } }, "Đã hiệu chỉnh tâm ngắm mới");
+                    
+                    isCenteringMode = false;
+                    recenterBtn.classList.remove('btn-success');
+                    recenterBtn.classList.add('btn-secondary');
+                    videoFeed.style.cursor = 'default';
+                });
+            }
+            if (zoomSlider) {
+                zoomSlider.addEventListener('mousedown', () => isUserDraggingZoom = true);
+                zoomSlider.addEventListener('mouseup', () => isUserDraggingZoom = false);
+
+                zoomSlider.addEventListener('input', () => {
+                    const zoomValue = parseFloat(zoomSlider.value);
+                    zoomValueDisplay.textContent = `${zoomValue.toFixed(1)}x`;
+                });
+                
+                zoomSlider.addEventListener('change', () => {
+                    const zoomValue = parseFloat(zoomSlider.value);
+                    sendPiCommand('/set_zoom', { zoom: zoomValue }, `Đã tinh chỉnh zoom ${zoomValue.toFixed(1)}x`);
+                });
             }
         }
-
-        if (recenterBtn) {
-            recenterBtn.addEventListener('click', () => {
-                isCenteringMode = !isCenteringMode;
-                recenterBtn.classList.toggle('btn-success', isCenteringMode);
-                recenterBtn.classList.toggle('btn-secondary', !isCenteringMode);
-                videoFeed.style.cursor = isCenteringMode ? 'crosshair' : 'default';
-            });
-        }
-        if (videoFeed) {
-            videoFeed.addEventListener('click', (event) => {
-                if (!isCenteringMode) return;
-                const rect = videoFeed.getBoundingClientRect();
-                const x = event.clientX - rect.left;
-                const y = event.clientY - rect.top;
-                const nativeWidth = 480; const nativeHeight = 640;
-                const scaledX = Math.round((x / videoFeed.clientWidth) * nativeWidth);
-                const scaledY = Math.round((y / videoFeed.clientHeight) * nativeHeight);
-                showToast("Đã hiệu chỉnh tâm ngắm mới");
-                sendPiCommand('/set_center', { center: { x: scaledX, y: scaledY } });
-                isCenteringMode = false;
-                recenterBtn.classList.remove('btn-success');
-                recenterBtn.classList.add('btn-secondary');
-                videoFeed.style.cursor = 'default';
-            });
-        }
-        if (zoomSlider) {
-            // Sự kiện này cập nhật giá trị và gửi lệnh đi liên tục khi kéo
-            zoomSlider.addEventListener('input', () => {
-                const zoomValue = parseFloat(zoomSlider.value);
-                // Gửi lệnh đi nhưng không hiện toast
-                sendPiCommand('/set_zoom', { zoom: zoomValue }); 
-                zoomValueDisplay.textContent = `${zoomValue.toFixed(1)}x`;
-            });
-
-            // Sự kiện này chỉ kích hoạt khi người dùng nhả chuột
-            // Chúng ta sẽ dùng nó để hiện toast
-            zoomSlider.addEventListener('change', () => {
-                const zoomValue = parseFloat(zoomSlider.value);
-                showToast(`Đã tinh chỉnh zoom ${zoomValue.toFixed(1)}x`);
-            });
-        }
     }
+
+    main();
 });

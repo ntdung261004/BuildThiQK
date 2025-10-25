@@ -1,218 +1,190 @@
 # controllers/pi_controller.py
 
-from flask import Blueprint, request, jsonify, Response, session
+from flask import Blueprint, request, jsonify, Response
+from flask_socketio import emit
+import os
 import queue
-import threading
 import time
 import base64
-import os
-from flask import current_app
-import io # Thêm thư viện này để làm việc với stream dữ liệu
-
-from datetime import datetime
 from threading import Lock
+
+# <<< BẮT ĐẦU PHẦN THAY ĐỔI LỚN >>>
+# 1. Import 'socketio' và 'app' từ file app chính của bạn.
+from app import socketio, app
+# <<< KẾT THÚC PHẦN THAY ĐỔI LỚN >>>
+
 from models import db, Shot, TrainingSession, SessionStatus
 
-# Tạo một Blueprint mới cho các chức năng liên quan đến Pi
+# Tạo Blueprint và sử dụng logger chung của ứng dụng
 pi_bp = Blueprint('pi_bp', __name__)
+logger = app.logger
 
+# --- Các biến trạng thái toàn cục (được quản lý an toàn bằng Lock) ---
 STATE_LOCK = Lock()
-
-# Đây sẽ là nơi lưu trữ xạ thủ đang hoạt động, thay vì dùng session
-ACTIVE_SHOOTER_STATE = {
-    'session_id': None,
-    'soldier_id': None
-}
-# --- Các biến trạng thái sẽ được quản lý trong blueprint này ---
+ACTIVE_SHOOTER_STATE = {'session_id': None, 'soldier_id': None}
 COMMAND_QUEUE = queue.Queue(maxsize=10)
+
+# Các biến mới để quản lý kết nối WebSocket của Pi
 pi_connected = False
 last_heartbeat = 0
-CURRENT_PI_CONFIG = {'zoom': 1.0, 'center': None}
+pi_connection_sid = None # Biến để lưu session ID của Pi, giúp phân biệt Pi với các trình duyệt
+
 latest_processed_data = {
     'time': '--:--:--', 'target': 'Chưa có kết quả', 'score': '--.-',
-    'image_data': 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII='
+    'image_data': None, 'shot_id': None
 }
 
-# --- Lớp quản lý Livestream ---
-class LivestreamManager:
-    def __init__(self):
-        self.frame = None
-        self.lock = threading.Lock()
-    def update_frame(self, frame):
-        with self.lock:
-            self.frame = frame
-    def generate_frames_for_client(self):
-        while True:
-            with self.lock:
-                if self.frame is None:
-                    time.sleep(0.1)
-                    continue
-                frame_to_send = self.frame
-            try:
-                yield (b'--frame\r\n'
-                       b'Content-Type: image/jpeg\r\n\r\n' + frame_to_send + b'\r\n')
-                time.sleep(1/30)
-            except GeneratorExit:
-                return
+# =======================================================================
+# === LOGIC MỚI: SỬ DỤNG SOCKET.IO ĐỂ XỬ LÝ KẾT NỐI VÀ STREAM VIDEO ===
+# =======================================================================
 
-livestream_manager = LivestreamManager()
+@socketio.on('connect')
+def handle_connect():
+    """
+    Sự kiện này được kích hoạt khi bất kỳ client nào (Pi hoặc trình duyệt) kết nối.
+    request.sid là một ID duy nhất cho mỗi kết nối.
+    """
+    logger.info(f"SOCKET.IO: Client đã kết nối với SID: {request.sid}")
 
-# --- Thêm định nghĩa thư mục lưu ảnh tĩnh ---
-UPLOAD_FOLDER = 'static/uploads'
-if not os.path.exists(UPLOAD_FOLDER):
-    os.makedirs(UPLOAD_FOLDER)
+@socketio.on('disconnect')
+def handle_disconnect():
+    """
+    Sự kiện này được kích hoạt khi một client ngắt kết nối.
+    """
+    global pi_connected, last_heartbeat, pi_connection_sid
+    with STATE_LOCK:
+        # Quan trọng: Kiểm tra xem client vừa ngắt kết nối có phải là Pi không.
+        if request.sid == pi_connection_sid:
+            pi_connected = False
+            last_heartbeat = 0
+            pi_connection_sid = None # Reset SID khi Pi ngắt kết nối
+            logger.warning(f"SOCKET.IO: Raspberry Pi (SID: {request.sid}) đã ngắt kết nối.")
+        else:
+            logger.info(f"SOCKET.IO: Một trình duyệt (SID: {request.sid}) đã ngắt kết nối.")
 
-# --- Các API giao tiếp với Pi và Frontend ---
+@socketio.on('pi_heartbeat')
+def handle_pi_heartbeat(data):
+    """
+    Sự kiện này được Pi gửi định kỳ để báo rằng nó vẫn "sống".
+    Đây là nơi chúng ta xác định đâu là kết nối của Pi.
+    """
+    global pi_connected, last_heartbeat, pi_connection_sid
+    with STATE_LOCK:
+        # Nếu đây là heartbeat đầu tiên, hoặc SID thay đổi, ghi nhận kết nối của Pi
+        if not pi_connected or pi_connection_sid != request.sid:
+            logger.info(f"✅ SOCKET.IO: Raspberry Pi đã kết nối thành công với SID: {request.sid}")
+            pi_connection_sid = request.sid
+        
+        pi_connected = True
+        last_heartbeat = time.time()
 
-@pi_bp.route('/video_upload', methods=['POST'])
-def video_upload():
-    global pi_connected, last_heartbeat
-    livestream_manager.update_frame(request.data)
-    last_heartbeat = time.time()
-    pi_connected = True
-    return ('', 204)
+@socketio.on('pi_stream')
+def handle_pi_stream(data):
+    """
+    Đây là sự kiện chính: Nhận khung hình từ Pi và phát lại cho tất cả trình duyệt.
+    """
+    # emit() sẽ gửi sự kiện 'server_stream' đến các client.
+    # - broadcast=True: Gửi cho tất cả mọi người.
+    # - include_self=False: Không gửi lại cho chính người gửi (là Pi).
+    emit('server_stream', data, broadcast=True, include_self=False)
+
+# =====================================================================
+# === CÁC API ENDPOINT KHÁC (Được giữ lại hoặc tinh chỉnh) ===
+# =====================================================================
+
+@pi_bp.route('/connection-status')
+def connection_status():
+    """
+    Kiểm tra xem Pi có còn kết nối không, dựa vào heartbeat gần nhất.
+    Frontend vẫn gọi API này để cập nhật banner trạng thái.
+    """
+    with STATE_LOCK:
+        # Coi là mất kết nối nếu không nhận được heartbeat trong 5 giây
+        is_connected = (time.time() - last_heartbeat) < 5
+    
+    status = 'connected' if is_connected else 'disconnected'
+    return jsonify({'status': status})
 
 @pi_bp.route('/processed_data_upload', methods=['POST'])
 def processed_data_upload():
+    """Endpoint này vẫn được Pi sử dụng để gửi kết quả bắn (điểm số, ảnh đã xử lý)."""
     global latest_processed_data
     data = request.get_json()
     if not data:
         return jsonify({'status': 'error', 'message': 'Invalid data'}), 400
 
-    # Gán các giá trị mặc định vào dữ liệu nhận được
     data['shot_id'] = time.time()
     data['saved_to_db'] = False
-    
-    # Thêm trường image_path để lát nữa có thể truy cập từ frontend
-    data['image_path'] = None 
 
-    active_session_id = None
-    active_soldier_id = None
-
-    # Bước 1: Khóa và đọc trạng thái hiện tại một cách an toàn
+    active_session_id, active_soldier_id = None, None
     with STATE_LOCK:
         active_session_id = ACTIVE_SHOOTER_STATE.get('session_id')
         active_soldier_id = ACTIVE_SHOOTER_STATE.get('soldier_id')
     
-    # Bước 2: Chỉ xử lý nếu có xạ thủ đang được kích hoạt
     if active_session_id and active_soldier_id:
         try:
             current_session = db.session.get(TrainingSession, active_session_id)
             if current_session and current_session.status != SessionStatus.COMPLETED:
-                data = request.get_json()
-                score = data.get('score')
-                target_name = data.get('target')
                 image_data = data.get('image_data')
+                image_filename = None
 
-                # === BẮT ĐẦU PHẦN SỬA LỖI ===
-
-                image_filename = None # 1. Khởi tạo tên file ảnh là None
-
-                # 2. Xử lý và lưu ảnh trước (nếu có)
                 if image_data:
                     try:
-                        # Tạo tên file duy nhất
                         image_filename = f"shot_{active_session_id}_{active_soldier_id}_{int(time.time())}.jpg"
-                        # Lấy đường dẫn từ config của app
-                        image_path = os.path.join(current_app.config['SHOT_IMAGE_FOLDER'], image_filename)
-
-                        # Giải mã base64 và lưu file
+                        image_path = os.path.join(app.config['SHOT_IMAGE_FOLDER'], image_filename)
                         img_bytes = base64.b64decode(image_data)
                         with open(image_path, 'wb') as f:
                             f.write(img_bytes)
-                        current_app.logger.info(f"✅ Đã lưu ảnh kết quả: {image_path}")
-
+                        logger.info(f"✅ Đã lưu ảnh kết quả: {image_path}")
                     except Exception as e:
-                        current_app.logger.error(f"❌ Lỗi khi lưu ảnh kết quả: {e}", exc_info=True)
-                        image_filename = None # Reset về None nếu có lỗi
+                        logger.error(f"❌ Lỗi khi lưu ảnh kết quả: {e}", exc_info=True)
+                        image_filename = None
 
-                # 3. Bây giờ mới tạo đối tượng Shot với thông tin đầy đủ
                 new_shot = Shot(
                     session_id=active_session_id,
                     soldier_id=active_soldier_id,
-                    score=score,
-                    target_name=target_name,
-                    result_image_path=image_filename # Gán tên file đã xử lý
+                    score=data.get('score'),
+                    target_name=data.get('target'),
+                    result_image_path=image_filename
                 )
-                
                 db.session.add(new_shot)
                 db.session.commit()
                 
-                print(f"💾 Đã lưu lần bắn vào database cho session {active_session_id}")
-                data['saved_to_db'] = True # Cập nhật cờ báo hiệu đã lưu thành công
-                data['image_path'] = image_path # Truyền đường dẫn ảnh mới vào dữ liệu
+                logger.info(f"💾 Đã lưu lần bắn vào DB cho session {active_session_id}")
+                data['saved_to_db'] = True
             else:
                 status_str = "không tồn tại" if not current_session else "đã kết thúc"
-                current_app.logger.warning(f"⚠️ Từ chối lưu vì phiên #{active_session_id} {status_str}.")
-
+                logger.warning(f"⚠️ Từ chối lưu vì phiên #{active_session_id} {status_str}.")
         except Exception as e:
             db.session.rollback()
-            current_app.logger.error(f"❌ Lỗi khi lưu lần bắn vào database: {e}", exc_info=True)
+            logger.error(f"❌ Lỗi khi lưu lần bắn vào DB: {e}", exc_info=True)
     else:
-        print("⚠️ Nhận được dữ liệu bắn nhưng không lưu vì không có xạ thủ được kích hoạt.")
+        logger.warning("⚠️ Nhận dữ liệu bắn nhưng không lưu vì không có xạ thủ được kích hoạt.")
 
-    # Cập nhật dữ liệu tạm thời để gửi về cho giao diện
-    latest_processed_data.update(data)
+    with STATE_LOCK:
+        latest_processed_data.update(data)
+    
+    # THÊM MỚI: Sau khi nhận được kết quả, phát nó qua WebSocket cho các trình duyệt
+    socketio.emit('new_processed_data', latest_processed_data)
+    logger.info("SOCKET.IO: Đã phát dữ liệu kết quả bắn mới cho các trình duyệt.")
     
     return jsonify({'status': 'success'})
-
-# <<< THÊM LẠI: Route để trình duyệt lấy dữ liệu mới nhất >>>
+    
 @pi_bp.route('/data_feed')
 def data_feed():
-    # Thêm khóa để truy cập an toàn
     with STATE_LOCK:
         return jsonify(latest_processed_data)
 
-
-@pi_bp.route('/connection-status')
-def connection_status():
-    global pi_connected, last_heartbeat
-    if time.time() - last_heartbeat > 5:
-        pi_connected = False
-
-    if pi_connected:
-        # Nếu kết nối, trả về trạng thái và thông số zoom hiện tại
-        return jsonify({
-            'status': 'connected',
-            'zoom': CURRENT_PI_CONFIG.get('zoom', 1.0)
-        })
-    else:
-        # Nếu mất kết nối, chỉ trả về trạng thái
-        return jsonify({'status': 'disconnected'})
-
-@pi_bp.route('/video_feed')
-def video_feed():
-    if not pi_connected:
-        return Response("<h1>Thiết bị không kết nối</h1>", mimetype='text/html')
-    return Response(livestream_manager.generate_frames_for_client(), mimetype='multipart/x-mixed-replace; boundary=frame')
-
-@pi_bp.route('/report_config', methods=['POST'])
-def report_config():
-    global CURRENT_PI_CONFIG
-    data = request.get_json()
-    if data:
-        CURRENT_PI_CONFIG.update(data)
-        return jsonify({'status': 'success'})
-    return jsonify({'status': 'error'}), 400
-
-@pi_bp.route('/get_current_config')
-def get_current_config():
-    return jsonify(CURRENT_PI_CONFIG)
-
+# Các API để gửi lệnh từ web đến Pi vẫn giữ nguyên.
 @pi_bp.route('/set_zoom', methods=['POST'])
 def set_zoom():
     data = request.get_json()
     zoom_level = data.get('zoom')
     if zoom_level:
-        # --- DÒNG THÊM MỚI ---
-        # Cập nhật trạng thái zoom hiện tại vào biến toàn cục
-        CURRENT_PI_CONFIG['zoom'] = float(zoom_level)
-        # --------------------
-
         command = {'type': 'zoom', 'value': zoom_level}
         try:
             COMMAND_QUEUE.put_nowait(command)
-            return jsonify({'status': 'success'})
+            return jsonify({'status': 'success', 'message': f'Đã gửi lệnh zoom {zoom_level}x'})
         except queue.Full:
             return jsonify({'status': 'error', 'message': 'Hàng đợi lệnh đang đầy.'}), 503
     return jsonify({'status': 'error', 'message': 'Dữ liệu không hợp lệ.'}), 400
@@ -221,36 +193,68 @@ def set_zoom():
 def set_center():
     data = request.get_json()
     center_value = data.get('center')
-
-    # Nếu giá trị là một dictionary (chứa x, y) -> lệnh lấy từ click chuột
     if isinstance(center_value, dict) and 'x' in center_value and 'y' in center_value:
         command = {'type': 'center', 'value': center_value}
-    # Nếu giá trị là một chuỗi (vd: 'recenter') -> lệnh lấy từ nút bấm
-    elif isinstance(center_value, str):
-        command = {'type': 'center', 'value': center_value}
     else:
-        # Nếu không khớp, trả về lỗi
         return jsonify({'status': 'error', 'message': 'Dữ liệu không hợp lệ.'}), 400
 
     try:
         COMMAND_QUEUE.put_nowait(command)
-        return jsonify({'status': 'success'})
+        return jsonify({'status': 'success', 'message': 'Đã gửi lệnh hiệu chỉnh tâm'})
     except queue.Full:
         return jsonify({'status': 'error', 'message': 'Hàng đợi lệnh đang đầy.'}), 503
 
-# <<< SỬA ĐỔI HOÀN TOÀN HÀM NÀY >>>
 @pi_bp.route('/get_command')
 def get_command():
     response_data = {
         'command': None,
-        'timestamp': time.time() # Luôn trả về timestamp hiện tại của server
+        'timestamp': time.time()
     }
     try:
-        # Lấy lệnh từ hàng đợi nếu có
         command = COMMAND_QUEUE.get_nowait()
         response_data['command'] = command
     except queue.Empty:
-        # Nếu không có lệnh, 'command' sẽ vẫn là None
         pass
     
     return jsonify(response_data)
+
+# Các endpoint quản lý trạng thái xạ thủ (giữ nguyên, không thay đổi)
+@pi_bp.route('/api/activate_shooter', methods=['POST'])
+def activate_shooter():
+    data = request.get_json()
+    session_id = data.get('session_id')
+    soldier_id = data.get('soldier_id')
+
+    if not session_id or not soldier_id:
+        return jsonify({'error': 'Thiếu thông tin'}), 400
+
+    with STATE_LOCK:
+        ACTIVE_SHOOTER_STATE['session_id'] = str(session_id)
+        ACTIVE_SHOOTER_STATE['soldier_id'] = str(soldier_id)
+        latest_processed_data.update({
+            'time': '--:--:--', 'target': '--', 'score': '--.-', 'shot_id': None
+        })
+    
+    logger.info(f"🔫 Đã kích hoạt xạ thủ ID {soldier_id} cho phiên {session_id}")
+    return jsonify({'status': 'success'})
+
+@pi_bp.route('/api/session/<int:session_id>/active_shooter', methods=['GET'])
+def get_active_shooter_for_session(session_id):
+    with STATE_LOCK:
+        active_session_id = ACTIVE_SHOOTER_STATE.get('session_id')
+        active_soldier_id = ACTIVE_SHOOTER_STATE.get('soldier_id')
+
+    if active_session_id and int(active_session_id) == session_id:
+        return jsonify({'active_soldier_id': int(active_soldier_id)})
+    
+    return jsonify({'active_soldier_id': None})
+
+@pi_bp.route('/api/deactivate_shooter', methods=['POST'])
+def deactivate_shooter():
+    with STATE_LOCK:
+        session_id = ACTIVE_SHOOTER_STATE['session_id']
+        ACTIVE_SHOOTER_STATE['session_id'] = None
+        ACTIVE_SHOOTER_STATE['soldier_id'] = None
+    
+    logger.info(f"🔴 Xạ thủ đã được hủy kích hoạt cho phiên {session_id} (người dùng rời trang).")
+    return jsonify({'status': 'deactivated'})

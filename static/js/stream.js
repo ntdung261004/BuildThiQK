@@ -1,7 +1,7 @@
 // static/js/stream.js
 
 document.addEventListener('DOMContentLoaded', function() {
-    // --- KHAI BÁO BIẾN ---
+    // --- KHAI BÁO BIẾN (Giữ nguyên từ file gốc của bạn) ---
     const videoFeed = document.getElementById('video-feed');
     const statusMessage = document.getElementById('status-message');
     const connectionBanner = document.getElementById('connection-status-banner');
@@ -20,7 +20,6 @@ document.addEventListener('DOMContentLoaded', function() {
     let isCalibrating = false;
     const STREAM_SIZE = { width: 480, height: 640 };
 
-    // Tạo canvas để vẽ
     const canvas = document.createElement('canvas');
     const ctx = canvas.getContext('2d');
     if (videoFeed) {
@@ -32,22 +31,46 @@ document.addEventListener('DOMContentLoaded', function() {
         canvas.style.pointerEvents = 'none';
     }
 
-    // --- CÁC HÀM XỬ LÝ ---
+    // <<< BẮT ĐẦU PHẦN THAY ĐỔI LỚN >>>
+
+    // 1. Khởi tạo kết nối WebSocket tới server.
+    //    Hàm io() được cung cấp bởi thư viện chúng ta đã thêm vào livestream.html.
+    const socket = io();
+
+    // 2. Lắng nghe các sự kiện từ server qua WebSocket.
+    socket.on('connect', () => {
+        console.log('✅ STREAM: Đã kết nối tới server qua WebSocket!');
+    });
+
+    socket.on('server_stream', (data) => {
+        // 3. Đây là nơi nhận video!
+        //    Khi server gửi sự kiện 'server_stream', chúng ta lấy dữ liệu ảnh base64
+        //    và cập nhật trực tiếp vào thuộc tính 'src' của thẻ <img>.
+        if (videoFeed && data.image) {
+            videoFeed.src = 'data:image/jpeg;base64,' + data.image;
+        }
+    });
+
+    socket.on('disconnect', () => {
+        console.warn('⚠️ STREAM: Đã mất kết nối WebSocket.');
+        // Logic cập nhật giao diện khi mất kết nối đã được xử lý bởi checkConnectionStatus.
+    });
+
+    // <<< KẾT THÚC PHẦN THAY ĐỔI LỚN >>>
+
+    // --- CÁC HÀM XỬ LÝ (Giữ nguyên và tinh chỉnh) ---
 
     async function syncUiWithPiConfig() {
         try {
             const response = await fetch('/get_current_config');
+            if (!response.ok) return;
             const config = await response.json();
             
             if (config && config.zoom) {
                 console.log("Nhận được cấu hình từ server:", config);
                 const zoomValue = parseFloat(config.zoom);
-                if (zoomSlider) {
-                    zoomSlider.value = zoomValue;
-                }
-                if (zoomValueDisplay) {
-                    updateZoomValueDisplay();
-                }
+                if (zoomSlider) zoomSlider.value = zoomValue;
+                if (zoomValueDisplay) updateZoomValueDisplay();
             }
         } catch (error) {
             console.error("Không thể đồng bộ cấu hình:", error);
@@ -60,7 +83,6 @@ document.addEventListener('DOMContentLoaded', function() {
         }
     }
 
-    // === SỬA ĐỔI: Thay thế alert bằng toast trong hàm sendZoomCommand ===
     async function sendZoomCommand() {
         const zoomValue = zoomSlider.value;
         try {
@@ -73,7 +95,6 @@ document.addEventListener('DOMContentLoaded', function() {
             
             await response.json();
             showToast(`Đã tinh chỉnh zoom: ${zoomValue}x`);
-
         } catch (error) {
             console.error('Lỗi khi gửi lệnh zoom:', error);
             showToast('Gửi lệnh zoom thất bại!', 'danger');
@@ -160,7 +181,6 @@ document.addEventListener('DOMContentLoaded', function() {
         }
     }
 
-    // === SỬA ĐỔI: Thay thế alert bằng toast trong hàm handleVideoClick ===
     async function handleVideoClick(event) {
         if (!isCalibrating) return;
         const { renderedWidth, renderedHeight, offsetX, offsetY } = getRenderedVideoSize();
@@ -189,7 +209,6 @@ document.addEventListener('DOMContentLoaded', function() {
                 await response.json();
                 showToast('Đã hiệu chỉnh tâm ngắm mới');
                 toggleCalibrationMode();
-
             } catch (error) {
                 console.error('Lỗi khi gửi tọa độ:', error);
                 showToast('Gửi tọa độ thất bại!', 'danger');
@@ -197,6 +216,7 @@ document.addEventListener('DOMContentLoaded', function() {
         }
     }
 
+    // --- Hàm updateDisplay được tinh chỉnh ---
     function updateDisplay(isConnected) {
         if (isConnected) {
             statusMessage.style.display = 'none';
@@ -206,9 +226,12 @@ document.addEventListener('DOMContentLoaded', function() {
             connectionBanner.classList.remove('disconnected');
             connectionBanner.classList.add('connected');
             connectionText.innerHTML = '<i class="fas fa-check-circle"></i> Thiết bị đã kết nối';
-            videoFeed.src = "/video_feed";
             if (controlsContainer) controlsContainer.style.display = 'block';
-            syncUiWithPiConfig(); // Đồng bộ ngay khi có kết nối
+            syncUiWithPiConfig();
+            
+            // 4. XÓA DÒNG CŨ: Dòng `videoFeed.src = "/video_feed";` đã được xóa bỏ.
+            //    Video giờ được đẩy qua sự kiện 'server_stream' của WebSocket.
+            
         } else {
             statusMessage.style.display = 'flex';
             videoFeed.style.display = 'none';
@@ -217,7 +240,7 @@ document.addEventListener('DOMContentLoaded', function() {
             connectionBanner.classList.remove('connected');
             connectionBanner.classList.add('disconnected');
             connectionText.innerHTML = '<i class="fas fa-times-circle"></i> Mất kết nối với thiết bị';
-            videoFeed.src = "";
+            videoFeed.src = ""; // Xóa ảnh cũ khi mất kết nối
             if (controlsContainer) controlsContainer.style.display = 'none';
             if (isCalibrating) toggleCalibrationMode();
         }
@@ -245,6 +268,7 @@ document.addEventListener('DOMContentLoaded', function() {
             .catch(error => console.error('Lỗi khi lấy dữ liệu đã xử lý:', error));
     }
 
+    // Hàm checkConnectionStatus vẫn được giữ lại để cập nhật banner và các control
     function checkConnectionStatus() {
         fetch('/connection-status')
             .then(response => response.json())
@@ -267,7 +291,7 @@ document.addEventListener('DOMContentLoaded', function() {
             });
     }
 
-    // --- GÁN SỰ KIỆN ---
+    // --- GÁN SỰ KIỆN (Giữ nguyên) ---
     if (zoomSlider) zoomSlider.addEventListener('input', updateZoomValueDisplay);
     if (zoomApplyBtn) zoomApplyBtn.addEventListener('click', sendZoomCommand);
     if (calibrateBtn) calibrateBtn.addEventListener('click', toggleCalibrationMode);
@@ -280,15 +304,11 @@ document.addEventListener('DOMContentLoaded', function() {
                 ctx.clearRect(0, 0, canvas.width, canvas.height);
             }
         });
-        videoFeed.addEventListener('error', function() {
-            if (isConnected) {
-                isConnected = false;
-                updateDisplay(isConnected);
-            }
-        });
+        // Không cần xử lý lỗi cho thẻ <img> nữa vì src được cập nhật liên tục
     }
 
+    // --- KHỞI CHẠY ---
     checkConnectionStatus();
-    setInterval(checkConnectionStatus, 3000);
+    setInterval(checkConnectionStatus, 3000); // Vẫn cần để cập nhật banner
     syncUiWithPiConfig();
 });

@@ -1,54 +1,73 @@
 # run.py
+
 import threading
 import time
 import webbrowser
-from app import app, get_ip_address # Import app từ file app.py của bạn
-from waitress import serve
+import logging
+
+# <<< BẮT ĐẦU PHẦN THAY ĐỔI >>>
+# 1. Import thêm 'socketio' từ file app.py của bạn
+from app import app, socketio, get_ip_address
+# <<< KẾT THÚC PHẦN THAY ĐỔI >>>
 
 # --- CẤU HÌNH ---
 HOST = '0.0.0.0'
-PORT = 8080 # Hoặc port bạn đã dùng, ví dụ 8080
+PORT = 8080
+
+# Lấy logger đã được cấu hình từ app để log thống nhất
+logger = app.logger
 
 # --- CÁC HÀM CHỨC NĂNG ---
 
 def start_server():
-    """Hàm này sẽ chạy server Waitress."""
-    # Chúng ta dùng waitress.serve thay vì app.run để triển khai thực tế
-    serve(app, host=HOST, port=PORT, threads=8)
+    """Hàm này sẽ chạy server SocketIO bằng gevent."""
+    logger.info("🚀 Bắt đầu khởi chạy server ở chế độ SocketIO (WebSocket)...")
+    try:
+        # <<< BẮT ĐẦU PHẦN THAY ĐỔI >>>
+        # 2. Sử dụng socketio.run() để khởi chạy.
+        #    - 'app' là ứng dụng Flask gốc.
+        #    - use_reloader=False để tránh server khởi động lại hai lần.
+        #    - log_output=True để hiển thị log của gevent.
+        socketio.run(app, host=HOST, port=PORT, use_reloader=False, log_output=True)
+        # <<< KẾT THÚC PHẦN THAY ĐỔI >>>
+    except Exception as e:
+        logger.error(f"❌ Lỗi nghiêm trọng khi khởi chạy server SocketIO: {e}", exc_info=True)
+
 
 def open_browser():
     """Hàm này sẽ mở trình duyệt sau khi server đã sẵn sàng."""
-    # Lấy địa chỉ IP cục bộ để mở cho đúng
     ip_address = get_ip_address()
-    if ip_address == '127.0.0.1':
-        url = f"http://localhost:{PORT}"
-    else:
-        # Mở bằng IP mạng nội bộ nếu có
-        url = f"http://{ip_address}:{PORT}"
+    url = f"http://{ip_address}:{PORT}"
     
-    print(f"Server đã sẵn sàng. Đang mở trình duyệt tại: {url}")
-    webbrowser.open_new(url)
+    logger.info(f"Đang mở trình duyệt tại: {url}")
+    try:
+        webbrowser.open_new(url)
+    except Exception as e:
+        logger.warning(f"Không thể tự động mở trình duyệt: {e}")
 
 # --- KHỐI LỆNH CHÍNH ---
 
 if __name__ == '__main__':
-    # Chạy server trong một luồng (thread) riêng
-    # Điều này rất quan trọng để server không "block" việc mở trình duyệt
+    # Chạy server trong một luồng riêng để không block các tác vụ khác
     server_thread = threading.Thread(target=start_server)
     server_thread.daemon = True
     server_thread.start()
 
-    # Đợi 1-2 giây để server có thời gian khởi động
-    time.sleep(2)
+    # Đợi một chút để server có thời gian khởi động hoàn toàn
+    time.sleep(3)
 
     # Mở trình duyệt
-    open_browser()
+    # open_browser() # Bạn có thể bỏ comment dòng này nếu muốn tự động mở
+
+    logger.info("===================================================")
+    logger.info(f"✅ Server đã sẵn sàng!")
+    logger.info(f"   - Truy cập giao diện tại: http://{get_ip_address()}:{PORT}")
+    logger.info(f"   - Nhấn Ctrl+C trong cửa sổ này để dừng server.")
+    logger.info("===================================================")
     
-    # Giữ cho kịch bản chính chạy để server thread không bị tắt (trên một số hệ thống)
-    # Người dùng có thể đóng cửa sổ console này để tắt server.
-    print("Server đang chạy. Đóng cửa sổ này để tắt ứng dụng.")
+    # Giữ luồng chính chạy để server không bị tắt và để bắt tín hiệu Ctrl+C
     try:
         while True:
             time.sleep(1)
     except KeyboardInterrupt:
-        print("Đang tắt ứng dụng...")
+        logger.info("\n🛑 Nhận tín hiệu thoát... Đang tắt server.")
