@@ -1,4 +1,4 @@
-# controllers/pi_controller.py
+# BaiDuThiQuanKhu-code_ban_dau/controllers/pi_controller.py
 
 from flask import Blueprint, request, jsonify, Response, session
 import queue
@@ -191,6 +191,8 @@ def report_config():
     global CURRENT_PI_CONFIG
     data = request.get_json()
     if data:
+        # [SỬA ĐỔI] Thêm log để gỡ lỗi
+        current_app.logger.info(f"✅ Nhận được cấu hình từ Pi: {data}")
         CURRENT_PI_CONFIG.update(data)
         return jsonify({'status': 'success'})
     return jsonify({'status': 'error'}), 400
